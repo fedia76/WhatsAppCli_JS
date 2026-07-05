@@ -1,0 +1,18 @@
+{
+  "name": "whatsapp-archiver",
+  "version": "1.0.0",
+  "description": "Archive WhatsApp chats (messages + reactions) into a local SQLite database, using Baileys.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "better-sqlite3": "latest",
+    "pino": "latest"
+  }
+}
