@@ -21,7 +21,10 @@ export function toNumberTs(v) {
 export function getAuthorJid(rawMessage, ownJid) {
   const key = rawMessage.key
   if (key.fromMe) return ownJid
-  return key.participant || key.remoteJid
+  // WebMessageInfo porte `participant` à sa racine (pas seulement dans `key`) pour les messages
+  // de groupe restitués via l'historique ; sans ce fallback, l'auteur retombe sur remoteJid
+  // (= l'id du groupe lui-même), perdant à la fois l'identité réelle et toute résolution de nom.
+  return key.participant || rawMessage.participant || key.remoteJid
 }
 
 export function getReaction(rawMessage) {

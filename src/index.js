@@ -18,9 +18,11 @@ import {
 
 const AUTH_DIR = 'auth'
 const MEDIA_DIR = 'media'
-const MAX_HISTORY_BATCHES = 15
+const MAX_HISTORY_BATCHES = 200
 const HISTORY_BATCH_SIZE = 50
-const HISTORY_BATCH_TIMEOUT_MS = 8000
+const HISTORY_BATCH_TIMEOUT_MS = 25000
+const MAX_BATCH_RETRIES = 3
+const NOOP_LOGGER = { info: () => {}, debug: () => {}, warn: () => {}, error: () => {} }
 
 const db = openDb('whatsapp.db')
 const repo = makeRepo(db)
@@ -115,9 +117,23 @@ async function processMessage(sock, rawMessage) {
   historyEvents.emit(`sync:${chatId}`)
 }
 
+// les URLs de média whatsapp expirent (voir "oe=" dans le lien) ; pour un vieux message il faut
+// souvent redemander une URL fraîche. Le ré-upload auto de Baileys ne se déclenche jamais ici
+// (il teste error.status, qui n'existe pas sur les erreurs Boom qu'il lève lui-même — seul
+// error.output.statusCode est renseigné), donc on le refait nous-mêmes.
+async function downloadMediaWithReupload(sock, rawMessage) {
+  try {
+    return await downloadMediaMessage(rawMessage, 'buffer', {}, { logger: NOOP_LOGGER, reuploadRequest: sock.updateMediaMessage })
+  } catch (err) {
+    if (![404, 410].includes(err?.output?.statusCode)) throw err
+    const refreshed = await sock.updateMediaMessage(rawMessage)
+    return downloadMediaMessage(refreshed, 'buffer', {}, { logger: NOOP_LOGGER, reuploadRequest: sock.updateMediaMessage })
+  }
+}
+
 async function downloadAndSaveMedia(sock, rawMessage, chatId) {
   try {
-    const buffer = await downloadMediaMessage(rawMessage, 'buffer', {}, { logger: undefined, reuploadRequest: sock.updateMediaMessage })
+    const buffer = await downloadMediaWithReupload(sock, rawMessage)
     const content = extractContent(rawMessage)
     const ext = content.mimetype ? content.mimetype.split(';')[0].split('/')[1] : 'bin'
     const dir = path.join(MEDIA_DIR, sanitize(chatId))
@@ -163,18 +179,29 @@ async function deepFetchHistory(sock, chatId) {
     if (!oldest) break
 
     const key = { remoteJid: chatId, id: oldest.id, fromMe: !!oldest.from_me }
-    try {
-      // fetchMessageHistory attend un timestamp en millisecondes, alors que `timestamp` est stocké en secondes
-      await sock.fetchMessageHistory(HISTORY_BATCH_SIZE, key, oldest.timestamp * 1000)
-    } catch (err) {
-      console.warn(`  ! impossible de récupérer plus d'historique: ${err.message}`)
-      break
+
+    // fetchMessageHistory relaie la demande à ton téléphone (source de vérité de l'historique) ;
+    // un silence peut être transitoire (veille, réseau) plutôt qu'une vraie fin d'historique, donc
+    // on retente plusieurs fois avant d'abandonner ce lot.
+    let received = false
+    for (let attempt = 1; attempt <= MAX_BATCH_RETRIES && !received; attempt++) {
+      try {
+        // fetchMessageHistory attend un timestamp en millisecondes, alors que `timestamp` est stocké en secondes
+        await sock.fetchMessageHistory(HISTORY_BATCH_SIZE, key, oldest.timestamp * 1000)
+      } catch (err) {
+        console.warn(`  ! impossible de récupérer plus d'historique: ${err.message}`)
+        return
+      }
+      received = await waitForEvent(historyEvents, `sync:${chatId}`, HISTORY_BATCH_TIMEOUT_MS)
+      if (!received && attempt < MAX_BATCH_RETRIES) {
+        console.log(`  lot ${i + 1}, tentative ${attempt}/${MAX_BATCH_RETRIES} : pas de réponse du téléphone, nouvel essai...`)
+      }
     }
 
-    await waitForEvent(historyEvents, `sync:${chatId}`, HISTORY_BATCH_TIMEOUT_MS)
-
     const newOldest = repo.oldestMessage.get(chatId)
-    if (!newOldest || newOldest.timestamp >= oldest.timestamp) break // plus rien de plus ancien à récupérer
+    const total = repo.countMessages.get(chatId).n
+    console.log(`  lot ${i + 1}: ${received ? 'réponse reçue' : 'AUCUNE réponse après plusieurs tentatives'} — ${total} message(s) au total`)
+    if (!received || !newOldest || newOldest.timestamp >= oldest.timestamp) break // plus rien de plus ancien à récupérer, ou téléphone injoignable
   }
 }
 
@@ -334,10 +361,14 @@ async function main() {
     }
 
     for (const chat of selectedChats) {
-      if (downloadMedia) mediaChatIds.add(chat.id)
       console.log(`\n--- ${chat.name || chat.id} : récupération de l'historique complet ---`)
+      // le téléchargement média ne s'active qu'après le deep fetch : sinon, un média rencontré
+      // en plein milieu d'un lot d'historique introduit un await, ce qui laisse deepFetchHistory
+      // reprendre la main avant que tout le lot soit inséré (l'attente ne guette que le tout
+      // premier message traité), faussant la détection de fin d'historique et cassant la synchro.
       await deepFetchHistory(sock, chat.id)
       if (downloadMedia) {
+        mediaChatIds.add(chat.id)
         console.log(`  téléchargement des médias...`)
         await backfillMedia(sock, chat.id)
       }

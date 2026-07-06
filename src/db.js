@@ -4,15 +4,6 @@ export function openDb(file = 'whatsapp.db') {
   const db = new Database(file)
   db.pragma('journal_mode = WAL')
 
-  // les jids de messages/réactions portent parfois un suffixe d'appareil ("user:12@domain")
-  // absent des tables contacts/lid_mappings ; on l'ignore uniquement pour la résolution de nom.
-  db.function('normalize_jid', (jid) => {
-    if (!jid) return jid
-    const at = jid.indexOf('@')
-    const colon = jid.indexOf(':')
-    return colon !== -1 && colon < at ? jid.slice(0, colon) + jid.slice(at) : jid
-  })
-
   db.exec(`
     CREATE TABLE IF NOT EXISTS chats (
       id              TEXT PRIMARY KEY,
@@ -67,8 +58,15 @@ export function openDb(file = 'whatsapp.db') {
     CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id);
     CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions(message_id, chat_id);
 
+    -- DROP+CREATE (pas IF NOT EXISTS) : ces vues sont recréées à chaque démarrage pour repartir
+    -- de zéro sur leur définition (ex: retrait de la dépendance à la fonction custom normalize_jid,
+    -- invisible depuis un client SQLite externe comme DB Browser).
+    DROP VIEW IF EXISTS messages_readable;
+    DROP VIEW IF EXISTS reactions_readable;
+    DROP VIEW IF EXISTS contact_names;
+
     -- résout un jid (numéro ou lid) vers un nom de contact connu, dans un sens ou dans l'autre
-    CREATE VIEW IF NOT EXISTS contact_names AS
+    CREATE VIEW contact_names AS
       SELECT jid, name FROM contacts WHERE name IS NOT NULL
       UNION
       SELECT lm.lid AS jid, c.name AS name
@@ -79,15 +77,27 @@ export function openDb(file = 'whatsapp.db') {
       FROM lid_mappings lm JOIN contacts c ON c.jid = lm.lid
       WHERE c.name IS NOT NULL;
 
-    CREATE VIEW IF NOT EXISTS messages_readable AS
+    CREATE VIEW messages_readable AS
       SELECT m.*, COALESCE(cn.name, m.sender_name, m.sender_jid) AS sender_display_name
       FROM messages m
-      LEFT JOIN contact_names cn ON cn.jid = normalize_jid(m.sender_jid);
+      LEFT JOIN contact_names cn ON cn.jid = (
+        -- retire le suffixe d'appareil ("user:12@domain" -> "user@domain") absent des tables
+        -- contacts/lid_mappings ; en SQL pur pour rester lisible par n'importe quel client SQLite.
+        CASE WHEN instr(m.sender_jid, ':') > 0 AND instr(m.sender_jid, ':') < instr(m.sender_jid, '@')
+          THEN substr(m.sender_jid, 1, instr(m.sender_jid, ':') - 1) || substr(m.sender_jid, instr(m.sender_jid, '@'))
+          ELSE m.sender_jid
+        END
+      );
 
-    CREATE VIEW IF NOT EXISTS reactions_readable AS
+    CREATE VIEW reactions_readable AS
       SELECT r.*, COALESCE(cn.name, r.author_jid) AS author_display_name
       FROM reactions r
-      LEFT JOIN contact_names cn ON cn.jid = normalize_jid(r.author_jid);
+      LEFT JOIN contact_names cn ON cn.jid = (
+        CASE WHEN instr(r.author_jid, ':') > 0 AND instr(r.author_jid, ':') < instr(r.author_jid, '@')
+          THEN substr(r.author_jid, 1, instr(r.author_jid, ':') - 1) || substr(r.author_jid, instr(r.author_jid, '@'))
+          ELSE r.author_jid
+        END
+      );
   `)
 
   return db
